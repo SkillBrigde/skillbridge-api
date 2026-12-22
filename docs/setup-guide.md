@@ -98,6 +98,18 @@ Set-Location ../skillbridge-api
 
 Mặc định chỉ chạy PostgreSQL và Redis. Nếu dùng PostgreSQL development chung của nhóm, chỉ chạy `docker compose up -d redis` trong repo infra và cấu hình chuỗi kết nối DB được cấp qua SSH tunnel/mạng riêng. Nếu cần RabbitMQ/MinIO local để phát triển tích hợp, chạy `./scripts/start.ps1 -Optional` trong repo infra. Không chạy đồng thời Compose cũ của repo API vì trùng cổng.
 
+Nếu MinIO đã chạy trong Docker Desktop, dùng container đang có thay vì tạo thêm. Kiểm tra `http://127.0.0.1:9000/minio/health/live`; mở console ở cổng 9001 nếu container đã publish cổng này. Tạo bucket riêng tư `skillbridge-private-dev` và access key của ứng dụng chỉ có quyền đọc/ghi/xóa object trong bucket; không dùng root credentials cho API. Thêm các dòng sau vào `.env` của repo API (file này được Git bỏ qua), rồi khởi động lại API:
+
+```dotenv
+MaterialStorage__Endpoint=http://127.0.0.1:9000
+MaterialStorage__Bucket=skillbridge-private-dev
+MaterialStorage__Region=us-east-1
+MaterialStorage__AccessKey=<application-access-key>
+MaterialStorage__SecretKey=<application-secret-key>
+```
+
+Nếu API chạy trong container cùng mạng với MinIO, dùng `http://minio:9000`; nếu không cùng mạng trên Docker Desktop, dùng cổng host qua `http://host.docker.internal:9000`. Chỉ bật endpoint khi bucket và quyền ứng dụng đã sẵn sàng. Để trống endpoint sẽ tiếp tục lưu file mới trong PostgreSQL.
+
 ### Dịch vụ & cổng truy cập:
 
 | Dịch vụ | Cổng local | Cấu hình mẫu trong repo infra | Bật mặc định |

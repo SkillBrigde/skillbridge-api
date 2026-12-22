@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -25,7 +26,7 @@ public sealed class ApiHostTests
     [Fact]
     public async Task Root_reports_all_registered_modules_in_the_existing_order()
     {
-        await using var app = await StartAppAsync();
+        await using var app = await StartAppAsync(environmentName: Environments.Development);
         using var client = app.GetTestClient();
         using var response = await client.GetAsync("/");
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
@@ -38,6 +39,16 @@ public sealed class ApiHostTests
         Assert.Equal("/scalar/v1", body.RootElement.GetProperty("scalarDocs").GetString());
         Assert.Equal("/openapi/v1.json", body.RootElement.GetProperty("openApiSpec").GetString());
         Assert.True(response.Headers.Contains("X-Correlation-ID"));
+    }
+
+    [Fact]
+    public async Task Production_root_does_not_expose_module_metadata()
+    {
+        await using var app = await StartAppAsync();
+        using var client = app.GetTestClient();
+        using var response = await client.GetAsync("/");
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
 
     [Theory]
@@ -53,7 +64,7 @@ public sealed class ApiHostTests
     [InlineData("recommendations", "Recommendations")]
     public async Task Every_module_keeps_its_probe_route(string prefix, string expectedName)
     {
-        await using var app = await StartAppAsync();
+        await using var app = await StartAppAsync(environmentName: Environments.Development);
         using var client = app.GetTestClient();
         using var response = await client.GetAsync($"/api/v1/{prefix}/_module");
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
@@ -62,6 +73,19 @@ public sealed class ApiHostTests
         Assert.Equal(expectedName, body.RootElement.GetProperty("name").GetString());
         Assert.Equal(prefix, body.RootElement.GetProperty("routePrefix").GetString());
         Assert.Equal("available", body.RootElement.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task Production_does_not_publish_module_probe_routes()
+    {
+        await using var app = await StartAppAsync();
+        using var client = app.GetTestClient();
+
+        foreach (var prefix in ModuleNames.Select(name => name.ToLowerInvariant()))
+        {
+            using var response = await client.GetAsync($"/api/v1/{prefix}/_module");
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        }
     }
 
     [Theory]
@@ -100,7 +124,7 @@ public sealed class ApiHostTests
     {
         await using var app = await StartAppAsync(configuredOrigins);
         using var client = app.GetTestClient();
-        using var request = new HttpRequestMessage(HttpMethod.Get, "/");
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/health/live");
         request.Headers.Add("Origin", origin);
         using var response = await client.SendAsync(request);
 
@@ -117,6 +141,38 @@ public sealed class ApiHostTests
         Assert.Equal(expectCredentials, response.Headers.Contains("Access-Control-Allow-Credentials"));
     }
 
+    [Fact]
+    public async Task Trusted_proxy_uses_only_the_last_forwarded_client_address()
+    {
+        await using var app = await StartAppAsync(knownProxy: "172.18.0.1");
+        using var client = app.GetTestClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/_test/proxy");
+        request.Headers.Add("X-Forwarded-For", "203.0.113.1, 198.51.100.42");
+        request.Headers.Add("X-Forwarded-Proto", "https");
+        using var response = await client.SendAsync(request);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("198.51.100.42", body.RootElement.GetProperty("ip").GetString());
+        Assert.Equal("https", body.RootElement.GetProperty("scheme").GetString());
+    }
+
+    [Fact]
+    public async Task Untrusted_proxy_cannot_replace_the_client_address()
+    {
+        await using var app = await StartAppAsync(knownProxy: "172.18.0.2");
+        using var client = app.GetTestClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/_test/proxy");
+        request.Headers.Add("X-Forwarded-For", "198.51.100.42");
+        request.Headers.Add("X-Forwarded-Proto", "https");
+        using var response = await client.SendAsync(request);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("172.18.0.1", body.RootElement.GetProperty("ip").GetString());
+        Assert.Equal("http", body.RootElement.GetProperty("scheme").GetString());
+    }
+
     [Theory]
     [InlineData("/openapi/v1.json")]
     [InlineData("/scalar/v1")]
@@ -129,12 +185,13 @@ public sealed class ApiHostTests
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
 
-    private static async Task<WebApplication> StartAppAsync(bool configuredOrigins = false)
+    private static async Task<WebApplication> StartAppAsync(
+        bool configuredOrigins = false, string? environmentName = null, string? knownProxy = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
             ApplicationName = typeof(Program).Assembly.GetName().Name,
-            EnvironmentName = Environments.Production
+            EnvironmentName = environmentName ?? Environments.Production
         });
         builder.Configuration.Sources.Clear();
         var settings = new Dictionary<string, string?>
@@ -145,6 +202,8 @@ public sealed class ApiHostTests
         };
         if (configuredOrigins)
             settings["Cors:AllowedOrigins:0"] = "https://client.example.test";
+        if (knownProxy is not null)
+            settings["ReverseProxy:KnownProxy"] = knownProxy;
         builder.Configuration.AddInMemoryCollection(settings);
         builder.Logging.ClearProviders();
         builder.WebHost.UseTestServer();
@@ -160,7 +219,18 @@ public sealed class ApiHostTests
                 _ => new UnavailableDatabase(), HealthStatus.Unhealthy, database.Tags));
         });
         var app = builder.Build();
+        if (knownProxy is not null)
+            app.Use((context, next) =>
+            {
+                context.Connection.RemoteIpAddress = IPAddress.Parse("172.18.0.1");
+                return next();
+            });
         app.UseApiPipeline();
+        app.MapGet("/_test/proxy", (HttpContext context) => Results.Ok(new
+        {
+            ip = context.Connection.RemoteIpAddress?.ToString(),
+            scheme = context.Request.Scheme
+        }));
         app.MapApiDocumentation();
         app.MapHostEndpoints(modules);
         app.MapModuleEndpoints(modules);

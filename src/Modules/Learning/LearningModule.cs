@@ -20,6 +20,10 @@ public sealed class LearningModule : ModuleDefinition
         services.AddDbContext<LearningDbContext>(options => options.UseNpgsql(connection,
             npgsql => npgsql.MigrationsHistoryTable("__EFMigrationsHistory", LearningDbContext.Schema)));
         services.TryAddScoped<ILearningBookingDirectory, UnavailableLearningBookings>();
+        if (string.IsNullOrWhiteSpace(configuration["MaterialStorage:Endpoint"]))
+            services.AddSingleton<ILearningMaterialStore, DatabaseLearningMaterialStore>();
+        else
+            services.AddSingleton<ILearningMaterialStore, S3LearningMaterialStore>();
         services.AddScoped<LearningSessions>();
     }
     public override void MapEndpoints(IEndpointRouteBuilder endpoints)
