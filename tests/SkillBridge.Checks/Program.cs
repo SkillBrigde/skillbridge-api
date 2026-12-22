@@ -45,7 +45,8 @@ internal static class Program
     {
         try
         {
-            Check(args.Length == 0 || args.SequenceEqual(["--database"]), "Usage: dotnet run --project tests/SkillBridge.Checks [-- --database]");
+            Check(args.Length == 0 || args.SequenceEqual(["--database"]) || args.SequenceEqual(["--minio"]),
+                "Usage: dotnet run --project tests/SkillBridge.Checks [-- --database|--minio]");
             await CheckResultsAsync();
             await IdentityRecoveryChecks.CheckDomainAsync();
             CheckDomain();
@@ -60,6 +61,7 @@ internal static class Program
             CheckModelsAndMigrations();
             Console.WriteLine("PASS: validation, HTTP errors, JSON, domain, boundaries and PostgreSQL migration SQL.");
             if (args.Contains("--database")) await DatabaseChecks.RunAsync();
+            else if (args.Contains("--minio")) await MinioChecks.RunAsync();
             else Console.WriteLine("SKIP: database/HTTP checks (use --database and SKILLBRIDGE_TEST_DATABASE).");
             return 0;
         }

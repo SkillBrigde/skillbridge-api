@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using SkillBridge.BuildingBlocks.Events;
 using SkillBridge.BuildingBlocks.Pagination;
 using SkillBridge.BuildingBlocks.Results;
@@ -10,7 +11,8 @@ using SkillBridge.Modules.Learning.Infrastructure;
 
 namespace SkillBridge.Modules.Learning.Application;
 
-public sealed class LearningSessions(LearningDbContext db, ILearningBookingDirectory bookings, TimeProvider clock)
+public sealed class LearningSessions(LearningDbContext db, ILearningBookingDirectory bookings, ILearningMaterialStore storage,
+    TimeProvider clock, ILogger<LearningSessions> logger)
 {
     public const int MaxMaterialBytes = 10 * 1024 * 1024;
 
@@ -169,14 +171,30 @@ public sealed class LearningSessions(LearningDbContext db, ILearningBookingDirec
     {
         var session = await AuthorizeAsync(id, user, admin, ct); if (session.IsFailure) return session.Error;
         var row = await db.Materials.AsNoTracking().SingleOrDefaultAsync(x => x.Id == materialId && x.SessionId == id, ct);
-        return row is null ? LearningErrors.Missing : new MaterialDownload(row.Data, row.FileName, row.ContentType);
+        if (row is null) return LearningErrors.Missing;
+        if (row.Data is not null) return new MaterialDownload(row.Data, row.FileName, row.ContentType);
+        if (row.ObjectKey is null || !storage.Enabled)
+            return Error.Failure("Learning.StorageUnavailable", "Kho tài liệu chưa được cấu hình.");
+        try
+        {
+            var bytes = await storage.GetAsync(row.ObjectKey, MaxMaterialBytes, ct);
+            if (bytes.LongLength != row.FileSizeBytes || !Convert.ToHexString(SHA256.HashData(bytes)).Equals(row.Sha256, StringComparison.OrdinalIgnoreCase))
+                return Error.Failure("Learning.StorageMismatch", "Nội dung tài liệu không khớp metadata.");
+            return new MaterialDownload(bytes, row.FileName, row.ContentType);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogError(exception, "Could not read material {MaterialId} from object storage.", materialId);
+            return Error.Failure("Learning.StorageUnavailable", "Tạm thời không thể tải tài liệu.");
+        }
     }
 
     public async Task<Result<MaterialResponse>> UploadAsync(Guid id, Guid user, string name, string? contentType, Stream body, CancellationToken ct)
     {
         var session = await AuthorizeAsync(id, user, false, ct); if (session.IsFailure) return session.Error;
         name = Uri.UnescapeDataString(name);
-        if (name.Length is < 1 or > 150 || name.Any(char.IsControl) || name.IndexOfAny(['/', '\\']) >= 0 || name is "." or "..")
+        if (name.Length is < 1 or > 150 || name.Any(char.IsControl) || name.IndexOfAny(['/', '\\', ':']) >= 0 ||
+            name is "." or ".." || name.EndsWith('.') || name.Trim() != name)
             return Error.Validation("Learning.InvalidFileName", "Tên file không hợp lệ.");
         using var buffer = new MemoryStream();
         var chunk = new byte[65536];
@@ -191,6 +209,38 @@ public sealed class LearningSessions(LearningDbContext db, ILearningBookingDirec
         if (type is null || contentType?.Split(';')[0].Trim().ToLowerInvariant() is { } declared && declared != "application/octet-stream" && declared != type)
             return Error.Validation("Learning.InvalidFileType", "Chỉ nhận PDF, PNG, JPEG hoặc TXT UTF-8 đúng nội dung và MIME.");
         var sha = Convert.ToHexString(SHA256.HashData(bytes));
+        if (storage.Enabled)
+        {
+            var key = $"learning/materials/{Guid.NewGuid():N}";
+            try { await storage.PutAsync(key, bytes, type, ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                await TryDeleteObjectAsync(key);
+                throw;
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger.LogError(exception, "Could not store a learning material.");
+                return Error.Failure("Learning.StorageUnavailable", "Tạm thời không thể lưu tài liệu.");
+            }
+            try
+            {
+                var result = await MutateAsync(id, user, _ =>
+                {
+                    var material = SessionMaterial.CreateStored(id, user, name, type, sha, bytes.LongLength, key, clock.GetUtcNow());
+                    db.Materials.Add(material);
+                    return Result.Success(new MaterialResponse(material.Id, user, name, type, bytes.Length, sha,
+                        $"/api/v1/learning/sessions/{id}/materials/{material.Id}/download", material.CreatedAtUtc));
+                }, ct);
+                if (result.IsFailure) await TryDeleteObjectAsync(key);
+                return result;
+            }
+            catch
+            {
+                await TryDeleteObjectAsync(key);
+                throw;
+            }
+        }
         return await MutateAsync(id, user, row =>
         {
             var material = SessionMaterial.Create(id, user, name, type, sha, bytes, clock.GetUtcNow());
@@ -200,12 +250,29 @@ public sealed class LearningSessions(LearningDbContext db, ILearningBookingDirec
         }, ct);
     }
 
-    public Task<Result<bool>> DeleteMaterialAsync(Guid id, Guid materialId, Guid user, CancellationToken ct) => MutateAsync(id, user, async (_, token) =>
+    public async Task<Result<bool>> DeleteMaterialAsync(Guid id, Guid materialId, Guid user, CancellationToken ct)
     {
-        var row = await db.Materials.SingleOrDefaultAsync(x => x.Id == materialId && x.SessionId == id && x.UploadedBy == user, token);
-        if (row is null) return Result.Failure<bool>(LearningErrors.Missing);
-        db.Materials.Remove(row); return Result.Success(true);
-    }, ct);
+        string? objectKey = null;
+        var result = await MutateAsync(id, user, async (_, token) =>
+        {
+            var row = await db.Materials.SingleOrDefaultAsync(x => x.Id == materialId && x.SessionId == id && x.UploadedBy == user, token);
+            if (row is null) return Result.Failure<bool>(LearningErrors.Missing);
+            if (row.ObjectKey is not null && !storage.Enabled)
+                return Result.Failure<bool>(Error.Failure("Learning.StorageUnavailable", "Kho tài liệu chưa được cấu hình."));
+            objectKey = row.ObjectKey;
+            db.Materials.Remove(row); return Result.Success(true);
+        }, ct);
+        if (result.IsSuccess && objectKey is not null && storage.Enabled) await TryDeleteObjectAsync(objectKey);
+        return result;
+    }
+
+    private async Task TryDeleteObjectAsync(string key)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try { await storage.DeleteAsync(key, timeout.Token); }
+        catch (Exception exception)
+        { logger.LogWarning(exception, "Could not remove orphaned object {ObjectKey}.", key); }
+    }
 
     private Task<Result<T>> MutateAsync<T>(Guid id, Guid user, Func<LearningSession, Result<T>> action, CancellationToken ct) =>
         MutateAsync(id, user, (session, _) => Task.FromResult(action(session)), ct);
@@ -287,9 +354,12 @@ public sealed class LearningSessions(LearningDbContext db, ILearningBookingDirec
     {
         if (bytes.Length == 0) return null;
         var extension = Path.GetExtension(name).ToLowerInvariant();
-        if (extension == ".pdf" && bytes.AsSpan().StartsWith("%PDF-"u8)) return "application/pdf";
-        if (extension == ".png" && bytes.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })) return "image/png";
-        if (extension is ".jpg" or ".jpeg" && bytes.Length >= 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255) return "image/jpeg";
+        if (extension == ".pdf" && bytes.AsSpan().StartsWith("%PDF-"u8) &&
+            bytes.AsSpan(Math.Max(0, bytes.Length - 1024)).IndexOf("%%EOF"u8) >= 0) return "application/pdf";
+        if (extension == ".png" && bytes.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }) &&
+            bytes.AsSpan().EndsWith(new byte[] { 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130 })) return "image/png";
+        if (extension is ".jpg" or ".jpeg" && bytes.Length >= 4 && bytes[0] == 255 && bytes[1] == 216 &&
+            bytes[2] == 255 && bytes[^2] == 255 && bytes[^1] == 217) return "image/jpeg";
         if (extension != ".txt") return null;
         try { return new UTF8Encoding(false, true).GetString(bytes).Any(x => char.IsControl(x) && x is not ('\r' or '\n' or '\t')) ? null : "text/plain"; }
         catch (DecoderFallbackException) { return null; }

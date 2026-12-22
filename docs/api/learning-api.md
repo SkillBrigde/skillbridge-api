@@ -82,13 +82,13 @@ Thay UUID/ngày ví dụ bằng dữ liệu thật. Chỉ giao cho Mentee của 
 POST gửi **raw bytes, không dùng multipart**:
 
 - Authorization Bearer như các API khác.
-- `X-File-Name`: tên file encodeURIComponent/percent-encoded UTF-8, tối đa 150 ký tự sau decode, không đường dẫn/ký tự điều khiển.
+- `X-File-Name`: tên file encodeURIComponent/percent-encoded UTF-8, tối đa 150 ký tự sau decode, không đường dẫn, dấu `:` hoặc ký tự điều khiển.
 - Content-Type đúng nội dung hoặc application/octet-stream. Không gửi file URL từ client.
-- Tối đa 10 MiB, không nhận file rỗng. Chỉ PDF/PNG/JPEG theo đuôi và chữ ký đầu file, TXT UTF-8 hợp lệ; không nhận HTML/SVG/executable. Đây không phải bộ quét malware hoặc parser đầy đủ nội dung file.
+- Tối đa 10 MiB, không nhận file rỗng. Chỉ PDF/PNG/JPEG theo đuôi, MIME và dấu hiệu đầu/cuối file, TXT UTF-8 hợp lệ; không nhận HTML/SVG/executable. Đây không phải bộ quét malware hoặc parser đầy đủ nội dung file; tài liệu không tin cậy cần được quét trước khi mở cho người khác tải.
 
-Blob bytea và metadata lưu cùng transaction PostgreSQL; không có đường dẫn public hoặc token tải trong URL. MaterialResponse: `id`, `uploadedBy`, `fileName`, `contentType`, `fileSizeBytes`, `sha256`, `downloadUrl`, `createdAtUtc`; danh sách không chứa blob. Web tải bằng JWT hoặc BFF, không mở downloadUrl như tài nguyên public.
+Khi `MaterialStorage__Endpoint` không được cấu hình, bytes và metadata tiếp tục lưu trong PostgreSQL như trước. Khi có cấu hình kho S3 tương thích, file mới lưu trong bucket riêng tư dưới object key ngẫu nhiên; PostgreSQL chỉ giữ metadata và key. Tài liệu cũ trong cột `data` vẫn đọc được. Migration `AddLearningObjectStorage` giữ dữ liệu cũ và không cho rollback khi còn hàng chỉ có object key. Không có đường dẫn public hoặc token tải trong URL. MaterialResponse: `id`, `uploadedBy`, `fileName`, `contentType`, `fileSizeBytes`, `sha256`, `downloadUrl`, `createdAtUtc`; danh sách không chứa blob. Web tải bằng JWT hoặc BFF, không mở downloadUrl như tài nguyên public.
 
-Download kiểm tra quyền rồi trả attachment, nosniff, private/no-store và CSP sandbox. Chỉ người upload được xóa. Lưu bytea phù hợp phạm vi hiện tại; cần chuyển object storage khi khối lượng tài liệu tăng.
+Download kiểm tra quyền; với file lưu trong MinIO, đối chiếu kích thước/SHA-256 với metadata rồi trả attachment, nosniff, private/no-store và CSP sandbox. Chỉ người upload được xóa. Nếu kho tệp lỗi, API trả 503; thao tác ghi thất bại không tự chuyển sang bytea. Lỗi xóa object sau khi xóa metadata được ghi cảnh báo để dọn thủ công.
 
 ## Lỗi và triển khai
 

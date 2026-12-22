@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using Amazon.S3;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -126,7 +127,7 @@ internal static class LearningChecks
         using var completedTask = await DatabaseChecks.SendAsync(client, HttpMethod.Patch, $"{root}/{firstId}/action-items/{taskId}", 204, new { isCompleted = true }, menteeToken);
         using var tasks = await DatabaseChecks.SendAsync(client, HttpMethod.Get, $"{root}/{firstId}/action-items", 200, bearer: menteeToken);
         Program.Check((await DatabaseChecks.JsonAsync(tasks)).GetProperty("items")[0].GetProperty("isCompleted").GetBoolean(), "Assigned Mentee could not complete their task.");
-        await CheckMaterialsAsync(client, root, firstId, menteeToken, mentor.Token, stranger.Token);
+        await CheckMaterialsAsync(client, services, root, firstId, menteeToken, mentor.Token, stranger.Token);
         var bookedSession = sessions[0].GetProperty("bookingSessionId").GetGuid();
         using var move = await DatabaseChecks.SendAsync(client, HttpMethod.Post, $"/api/v1/booking/bookings/{bookingId}/reschedule", 201,
             new { bookingSessionId = bookedSession, newSlotId = slotIds[2], reason = "Dời buổi đầu" }, menteeToken);
@@ -186,7 +187,7 @@ internal static class LearningChecks
         Console.WriteLine("PASS: Learning privacy, attendance/time windows, assignments, authorized file download, durable outbox/inbox and multi-session booking completion.");
     }
 
-    private static async Task CheckMaterialsAsync(HttpClient client, string root, Guid session, string mentee, string mentor, string stranger)
+    private static async Task CheckMaterialsAsync(HttpClient client, IServiceProvider services, string root, Guid session, string mentee, string mentor, string stranger)
     {
         var bytes = Encoding.UTF8.GetBytes("Tài liệu buổi học .NET 10");
         async Task<HttpResponseMessage> Upload(string name, byte[] data, string type)
@@ -202,11 +203,26 @@ internal static class LearningChecks
         Program.Check((int)executable.StatusCode == 400, "Executable file type accepted.");
         using var wrongMime = await Upload("notes.txt", bytes, "application/pdf");
         Program.Check((int)wrongMime.StatusCode == 400, "Mismatched MIME accepted.");
+        using var truncatedPng = await Upload("picture.png", [137, 80, 78, 71, 13, 10, 26, 10], "image/png");
+        Program.Check((int)truncatedPng.StatusCode == 400, "Truncated PNG accepted.");
+        using var truncatedPdf = await Upload("document.pdf", "%PDF-1.7"u8.ToArray(), "application/pdf");
+        Program.Check((int)truncatedPdf.StatusCode == 400, "Truncated PDF accepted.");
         using var large = await Upload("notes.txt", new byte[LearningSessions.MaxMaterialBytes + 1], "text/plain");
         Program.Check((int)large.StatusCode == 413, "Oversized material accepted.");
         using var uploaded = await Upload(Uri.EscapeDataString("bài-tập.txt"), bytes, "text/plain");
         Program.Check((int)uploaded.StatusCode == 201, "Valid UTF-8 material rejected.");
         var material = await DatabaseChecks.JsonAsync(uploaded); var id = material.GetProperty("id").GetGuid();
+        string? objectKey;
+        await using (var scope = services.CreateAsyncScope())
+        {
+            var row = await scope.ServiceProvider.GetRequiredService<LearningDbContext>().Materials.AsNoTracking().SingleAsync(x => x.Id == id);
+            var objectStore = scope.ServiceProvider.GetRequiredService<ILearningMaterialStore>();
+            if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MaterialStorage__Endpoint")))
+                Program.Check(objectStore.Enabled, "Configured MinIO storage was not used by the Learning module.");
+            Program.Check(!objectStore.Enabled || row.Data is null && row.ObjectKey is not null,
+                "MinIO upload stored file bytes in PostgreSQL or omitted its object key.");
+            objectKey = row.ObjectKey;
+        }
         var url = material.GetProperty("downloadUrl").GetString()!;
         using var metadata = await DatabaseChecks.SendAsync(client, HttpMethod.Get, $"{root}/{session}/materials", 200, bearer: mentor);
         Program.Check(!(await DatabaseChecks.JsonAsync(metadata)).GetProperty("items")[0].TryGetProperty("data", out _), "Materials list exposed raw blob data.");
@@ -218,6 +234,17 @@ internal static class LearningChecks
         using var foreignDelete = await DatabaseChecks.SendAsync(client, HttpMethod.Delete, $"{root}/{session}/materials/{id}", 404, bearer: mentor);
         using var ownDelete = await DatabaseChecks.SendAsync(client, HttpMethod.Delete, $"{root}/{session}/materials/{id}", 204, bearer: mentee);
         using var removed = await DatabaseChecks.SendAsync(client, HttpMethod.Get, url, 404, bearer: mentee);
+        if (objectKey is not null)
+        {
+            await using var scope = services.CreateAsyncScope();
+            var objectStore = scope.ServiceProvider.GetRequiredService<ILearningMaterialStore>();
+            try
+            {
+                await objectStore.GetAsync(objectKey, LearningSessions.MaxMaterialBytes, default);
+                throw new InvalidOperationException("Deleted learning material remains in MinIO.");
+            }
+            catch (AmazonS3Exception exception) when (exception.StatusCode == System.Net.HttpStatusCode.NotFound) { }
+        }
     }
 
     private static async Task DrainAsync(IServiceProvider services)

@@ -87,8 +87,9 @@ public sealed class SessionMaterial : AggregateRoot<Guid>
     public string ContentType { get; private set; } = "";
     public string Sha256 { get; private set; } = "";
     public long FileSizeBytes { get; private set; }
-    // shortcut: lưu bytea tối đa 10 MiB/tài liệu; chuyển object storage khi lượng tài liệu tăng.
-    public byte[] Data { get; private set; } = [];
+    // Legacy rows retain bytea; new rows may live in private S3-compatible storage.
+    public byte[]? Data { get; private set; }
+    public string? ObjectKey { get; private set; }
     public DateTimeOffset CreatedAtUtc { get; private set; }
     internal static SessionMaterial Create(Guid session, Guid author, string name, string type, string sha256, byte[] data, DateTimeOffset now) =>
         new()
@@ -101,6 +102,20 @@ public sealed class SessionMaterial : AggregateRoot<Guid>
             Sha256 = sha256,
             FileSizeBytes = data.LongLength,
             Data = data,
+            CreatedAtUtc = now
+        };
+    internal static SessionMaterial CreateStored(Guid session, Guid author, string name, string type, string sha256,
+        long size, string objectKey, DateTimeOffset now) =>
+        new()
+        {
+            Id = Guid.CreateVersion7(),
+            SessionId = session,
+            UploadedBy = author,
+            FileName = name,
+            ContentType = type,
+            Sha256 = sha256,
+            FileSizeBytes = size,
+            ObjectKey = objectKey,
             CreatedAtUtc = now
         };
 }

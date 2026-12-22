@@ -243,7 +243,6 @@ namespace SkillBridge.Modules.Learning.Infrastructure.Migrations
                         .HasColumnName("created_at_utc");
 
                     b.Property<byte[]>("Data")
-                        .IsRequired()
                         .HasColumnType("bytea")
                         .HasColumnName("data");
 
@@ -256,6 +255,11 @@ namespace SkillBridge.Modules.Learning.Infrastructure.Migrations
                     b.Property<long>("FileSizeBytes")
                         .HasColumnType("bigint")
                         .HasColumnName("file_size_bytes");
+
+                    b.Property<string>("ObjectKey")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("object_key");
 
                     b.Property<Guid>("SessionId")
                         .HasColumnType("uuid")
@@ -277,7 +281,7 @@ namespace SkillBridge.Modules.Learning.Infrastructure.Migrations
 
                     b.ToTable("session_materials", "learning", t =>
                         {
-                            t.HasCheckConstraint("ck_material_size", "file_size_bytes BETWEEN 1 AND 10485760 AND octet_length(data) = file_size_bytes");
+                            t.HasCheckConstraint("ck_material_size", "file_size_bytes BETWEEN 1 AND 10485760 AND ((data IS NOT NULL AND object_key IS NULL AND octet_length(data) = file_size_bytes) OR (data IS NULL AND object_key IS NOT NULL AND length(object_key) > 0))");
                         });
                 });
 

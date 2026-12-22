@@ -77,9 +77,11 @@ internal sealed class MaterialConfiguration : IEntityTypeConfiguration<SessionMa
 {
     public void Configure(EntityTypeBuilder<SessionMaterial> b)
     {
-        b.ToTable("session_materials", t => t.HasCheckConstraint("ck_material_size", "file_size_bytes BETWEEN 1 AND 10485760 AND octet_length(data) = file_size_bytes"));
+        b.ToTable("session_materials", t => t.HasCheckConstraint("ck_material_size",
+            "file_size_bytes BETWEEN 1 AND 10485760 AND ((data IS NOT NULL AND object_key IS NULL AND octet_length(data) = file_size_bytes) OR (data IS NULL AND object_key IS NOT NULL AND length(object_key) > 0))"));
         b.HasKey(x => x.Id); b.Ignore(x => x.DomainEvents); b.Property(x => x.Id).ValueGeneratedNever();
         b.Property(x => x.FileName).HasMaxLength(150); b.Property(x => x.ContentType).HasMaxLength(100); b.Property(x => x.Sha256).HasMaxLength(64);
+        b.Property(x => x.ObjectKey).HasMaxLength(200);
         b.HasOne<LearningSession>().WithMany().HasForeignKey(x => x.SessionId); b.HasIndex(x => new { x.SessionId, x.CreatedAtUtc });
     }
 }
